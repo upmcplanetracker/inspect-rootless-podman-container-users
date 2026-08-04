@@ -33,70 +33,35 @@
 #   -q, --quiet         Suppress per-container detail output (summary only)
 #   -l, --log-to-file   Write per-container detail to a timestamped log file
 #                       (default: ~/.local/share/inspect-container-users/)
+#   -p, --pull          Automatically pull missing images (otherwise skipped)
 #   -h, --help          Show this help message
 #
 # Examples:
 #   ./inspect-container-users.sh ~/.config/containers/systemd
 #   ./inspect-container-users.sh --quiet ~/.config/containers/systemd
-#   ./inspect-container-users.sh --log-to-file
+#   ./inspect-container-users.sh --log-to-file --pull
 #   ./inspect-container-users.sh -q -l
 
 set -uo pipefail  # no -e: individual container failures shouldn't kill the run
 
 # ---------------------------------------------------------------------------
-# Parse arguments
+# Functions
 # ---------------------------------------------------------------------------
-QUIET=false
-LOG_TO_FILE=false
-LOG_DIR="${LOG_DIR:-$HOME/.local/share/inspect-container-users}"
-HELP=false
-POS_ARGS=()
 
-while [[ $# -gt 0 ]]; do
-    case "$1" in
-        -q|--quiet)
-            QUIET=true
-            shift
-            ;;
-        -l|--log-to-file)
-            LOG_TO_FILE=true
-            shift
-            ;;
-        -h|--help)
-            HELP=true
-            shift
-            ;;
-        -*)
-            echo "Error: unknown option: $1" >&2
-            echo "Usage: $0 [-q|--quiet] [-l|--log-to-file] [quadlet_dir]" >&2
-            exit 1
-            ;;
-        *)
-            POS_ARGS+=("$1")
-            shift
-            ;;
-    esac
-done
+usage() {
+    cat <<'EOF'
+Usage: inspect-container-users.sh [options] [quadlet_dir]
 
-if [[ "$HELP" == true ]]; then
-    sed -n '/^# Usage:/,/^# /p' "$0" | sed 's/^# //' | sed 's/^#$/\n/'
+Options:
+  -q, --quiet         Suppress per-container detail output (summary only)
+  -l, --log-to-file   Write per-container detail to a timestamped log file
+                      (default: ~/.local/share/inspect-container-users/)
+  -p, --pull          Automatically pull missing images (otherwise skipped)
+  -h, --help          Show this help message
+EOF
     exit 0
-fi
+}
 
-QUADLET_DIR="${POS_ARGS[0]:-$HOME/.config/containers/systemd}"
-
-# ---------------------------------------------------------------------------
-# Logging setup
-# ---------------------------------------------------------------------------
-LOGFILE=""
-if [[ "$LOG_TO_FILE" == true ]]; then
-    mkdir -p "$LOG_DIR"
-    LOGFILE="$LOG_DIR/inspect-$(date +%Y%m%d_%H%M%S).log"
-    touch "$LOGFILE"
-fi
-
-# Helper: detail() writes to logfile (and stdout if not quiet)
-#         status() always writes to stdout
 detail() {
     if [[ -n "$LOGFILE" ]]; then
         printf '%s\n' "$@" >> "$LOGFILE"
@@ -126,10 +91,68 @@ progress_bar() {
     printf '\r  [%s] %3d%% (%d/%d) %s\e[K' "$bar" "$pct" "$current" "$total" "$label" >&2
 }
 
-# Clear progress bar line
 clear_progress() {
     printf '\r\e[K' >&2
 }
+
+cleanup() {
+    clear_progress
+}
+
+trap cleanup EXIT
+
+# ---------------------------------------------------------------------------
+# Parse arguments
+# ---------------------------------------------------------------------------
+QUIET=false
+LOG_TO_FILE=false
+AUTO_PULL=false
+LOG_DIR="${LOG_DIR:-$HOME/.local/share/inspect-container-users}"
+HELP=false
+POS_ARGS=()
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -q|--quiet)
+            QUIET=true
+            shift
+            ;;
+        -l|--log-to-file)
+            LOG_TO_FILE=true
+            shift
+            ;;
+        -p|--pull)
+            AUTO_PULL=true
+            shift
+            ;;
+        -h|--help)
+            HELP=true
+            shift
+            ;;
+        -*)
+            echo "Error: unknown option: $1" >&2
+            usage
+            ;;
+        *)
+            POS_ARGS+=("$1")
+            shift
+            ;;
+    esac
+done
+
+[[ "$HELP" == true ]] && usage
+
+QUADLET_DIR="${POS_ARGS[0]:-$HOME/.config/containers/systemd}"
+
+# ---------------------------------------------------------------------------
+# Logging setup
+# ---------------------------------------------------------------------------
+LOGFILE=""
+if [[ "$LOG_TO_FILE" == true ]]; then
+    mkdir -p "$LOG_DIR"
+    LOGFILE="$LOG_DIR/inspect-$(date +%Y%m%d_%H%M%S).log"
+    touch "$LOGFILE"
+fi
 
 # ---------------------------------------------------------------------------
 # Validate quadlet directory
@@ -139,8 +162,12 @@ if [[ ! -d "$QUADLET_DIR" ]]; then
     exit 1
 fi
 
+# Gather only regular files (ignore directories that might end in .container)
+unit_files=()
 shopt -s nullglob globstar
-unit_files=("$QUADLET_DIR"/**/*.container)
+for f in "$QUADLET_DIR"/**/*.container; do
+    [[ -f "$f" ]] && unit_files+=("$f")
+done
 shopt -u nullglob globstar
 
 if [[ ${#unit_files[@]} -eq 0 ]]; then
@@ -159,22 +186,23 @@ stopped_containers=()
 unknown_containers=()
 
 total=${#unit_files[@]}
+progress_eligible=false
+[[ -t 2 ]] && progress_eligible=true   # only show progress if stderr is a terminal
 
 for i in "${!unit_files[@]}"; do
     unit="${unit_files[$i]}"
     idx=$((i + 1))
     unit_base="$(basename "$unit" .container)"
 
-    # Show progress bar in quiet mode
-    if [[ "$QUIET" == true ]]; then
+    # Show progress bar in quiet mode (but only if terminal)
+    if [[ "$QUIET" == true && "$progress_eligible" == true ]]; then
         progress_bar "$idx" "$total" "$unit_base"
     fi
 
-    # FIX: stricter parsing - ignore comment lines, handle inline comments
-    image=$(grep -E '^\s*Image\s*=' "$unit" | grep -v '^\s*#' | head -n1 | sed -E 's/^\s*Image\s*=\s*//' | sed -E 's/\s+#.*$//' | tr -d '\r')
-    cname=$(grep -E '^\s*ContainerName\s*=' "$unit" | grep -v '^\s*#' | head -n1 | sed -E 's/^\s*ContainerName\s*=\s*//' | sed -E 's/\s+#.*$//' | tr -d '\r')
-    # Also check for User= override in the quadlet file
-    quadlet_user=$(grep -E '^\s*User\s*=' "$unit" | grep -v '^\s*#' | head -n1 | sed -E 's/^\s*User\s*=\s*//' | sed -E 's/\s+#.*$//' | tr -d '\r')
+    # Parse Image=, ContainerName=, User= (inline comments stripped)
+    image=$(grep -E '^\s*Image\s*=' "$unit" | head -n1 | sed -E 's/^\s*Image\s*=\s*//' | sed -E 's/\s+#.*$//' | tr -d '\r')
+    cname=$(grep -E '^\s*ContainerName\s*=' "$unit" | head -n1 | sed -E 's/^\s*ContainerName\s*=\s*//' | sed -E 's/\s+#.*$//' | tr -d '\r')
+    quadlet_user=$(grep -E '^\s*User\s*=' "$unit" | head -n1 | sed -E 's/^\s*User\s*=\s*//' | sed -E 's/\s+#.*$//' | tr -d '\r')
 
     [[ -z "$cname" ]] && cname="$unit_base"
 
@@ -189,6 +217,22 @@ for i in "${!unit_files[@]}"; do
     detail "Image:         $image"
     [[ -n "$quadlet_user" ]] && detail "Quadlet User=:  $quadlet_user"
     detail "-------------------------------------------------------------------"
+
+    # Check if image is available locally; optionally pull
+    if ! podman image exists "$image" 2>/dev/null; then
+        if [[ "$AUTO_PULL" == true ]]; then
+            detail "(Image not present locally, pulling...)"
+            if ! podman pull "$image" 2>&1 | while IFS= read -r line; do detail "$line"; done; then
+                detail "Failed to pull image '$image', skipping container '$cname'."
+                stopped_containers+=("$cname (image: $image, pull failed)")
+                continue
+            fi
+        else
+            detail "(Image not locally available -- use -p/--pull to pull automatically. Skipping.)"
+            stopped_containers+=("$cname (image: $image, not pulled)")
+            continue
+        fi
+    fi
 
     # --- /etc/passwd from image ---
     detail "--- /etc/passwd (from image) ---"
@@ -214,6 +258,12 @@ for i in "${!unit_files[@]}"; do
         detail "$config_user"
     fi
     detail ""
+
+    # --- Privilege-drop probe (run separately and keep output silent) ---
+    # We capture this but never print it; we only use it for analysis.
+    probe_out=$(podman run --rm --entrypoint sh "$image" -c \
+        'env; cat /etc/s6-overlay/s6-rc.d/*/run 2>/dev/null; cat /entrypoint.sh 2>/dev/null; cat /init 2>/dev/null' \
+        2>/dev/null)
 
     # --- Live user check ---
     detail "--- Live user (actual running process, via 'podman top') ---"
@@ -243,16 +293,12 @@ for i in "${!unit_files[@]}"; do
         detail "(no processes reported)"
         unknown_containers+=("$cname (no processes reported)")
     elif echo "$live_users" | grep -qE '(^|,)(root|0)(,|$)'; then
-
-        # Privilege-drop mechanism probe (only if root is detected)
+        # --- Privilege-drop mechanism analysis (using the stored probe_out) ---
         detail ""
         detail "  -- Privilege-drop mechanism probe --"
-        probe_out=$(podman run --rm --entrypoint sh "$image" -c \
-            'env; cat /etc/s6-overlay/s6-rc.d/*/run 2>/dev/null; cat /entrypoint.sh 2>/dev/null; cat /init 2>/dev/null' \
-            2>/dev/null | head -100)
 
         if [[ -z "$probe_out" ]]; then
-            detail "  (probe returned nothing -- image may lack sh, or none of these paths exist)"
+            detail "  (probe returned nothing — image may lack sh, or none of these paths exist)"
             mechanism="unknown"
         elif echo "$probe_out" | grep -qiE 'PUID|PGID'; then
             detail "  Found PUID/PGID reference(s) -- likely an s6-overlay/linuxserver.io-style"
@@ -295,8 +341,8 @@ for i in "${!unit_files[@]}"; do
     detail ""
 done
 
-# Clear progress bar before printing summary
-if [[ "$QUIET" == true ]]; then
+# Clear progress bar (trap also does it, but explicit call here for clarity)
+if [[ "$QUIET" == true && "$progress_eligible" == true ]]; then
     clear_progress
 fi
 
