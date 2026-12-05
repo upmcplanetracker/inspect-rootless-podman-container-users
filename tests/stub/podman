@@ -1,0 +1,119 @@
+#!/usr/bin/env bash
+#
+# Minimal podman stand-in for tests. State lives in $STUB_DIR:
+#
+#   ps.txt                       lines for `podman ps -a --format ...`
+#                                (name|PODMAN_SYSTEMD_UNIT|state|image-id)
+#   images/<key>/rootfs/         image filesystem (key = ref or ID, with
+#                                '/', ':' and '@' replaced by '_')
+#   images/<key>/id              full image ID
+#   images/<key>/user            Config.User
+#   images/<key>/env             Config.Env, one per line
+#   images/<key>/entrypoint      Config.Entrypoint + Config.Cmd, one per line
+#   containers/<name>/top        output of `podman top <name> user huser`
+#   containers/<name>/env        container Config.Env, one per line
+#   calls.log                    every invocation is appended here
+#
+# Scratch containers are tracked in scratch/<cid> -> image key.
+
+set -uo pipefail
+: "${STUB_DIR:?STUB_DIR not set}"
+mkdir -p "$STUB_DIR/scratch"
+printf '%s\n' "$*" >> "$STUB_DIR/calls.log"
+
+key() { printf '%s' "$1" | tr '/:@' '___'; }
+img_dir() { printf '%s/images/%s' "$STUB_DIR" "$(key "$1")"; }
+
+# Return the value following --format (or --format=...) in "$@".
+get_format() {
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --format) printf '%s' "$2"; return ;;
+            --format=*) printf '%s' "${1#--format=}"; return ;;
+        esac
+        shift
+    done
+}
+
+last_arg() { printf '%s' "${!#}"; }
+
+image_inspect() {
+    local fmt img d
+    fmt="$(get_format "$@")"
+    img="$(last_arg "$@")"
+    d="$(img_dir "$img")"
+    [[ -d "$d" ]] || { echo "Error: $img: image not known" >&2; exit 125; }
+    case "$fmt" in
+        *Config.User*)      cat "$d/user" 2>/dev/null; echo ;;
+        *Entrypoint*)       cat "$d/entrypoint" 2>/dev/null ;;
+        *Config.Env*)       cat "$d/env" 2>/dev/null ;;
+        *.Id*)              cat "$d/id" ;;
+        *) echo "stub: unsupported image inspect format: $fmt" >&2; exit 2 ;;
+    esac
+}
+
+cmd="${1:-}"; shift || true
+case "$cmd" in
+    ps)
+        cat "$STUB_DIR/ps.txt" 2>/dev/null
+        ;;
+    image)
+        sub="$1"; shift
+        case "$sub" in
+            exists)  [[ -d "$(img_dir "$1")" ]] ;;
+            inspect) image_inspect "$@" ;;
+            *) echo "stub: unsupported: image $sub" >&2; exit 2 ;;
+        esac
+        ;;
+    container)
+        sub="$1"; shift
+        case "$sub" in
+            inspect)
+                name="$(last_arg "$@")"
+                [[ -d "$STUB_DIR/containers/$name" ]] || exit 125
+                cat "$STUB_DIR/containers/$name/env" 2>/dev/null
+                ;;
+            *) echo "stub: unsupported: container $sub" >&2; exit 2 ;;
+        esac
+        ;;
+    create)
+        img="$(last_arg "$@")"
+        d="$(img_dir "$img")"
+        [[ -d "$d" ]] || { echo "Error: $img: image not known" >&2; exit 125; }
+        cid="scratch$RANDOM$RANDOM"
+        printf '%s' "$(key "$img")" > "$STUB_DIR/scratch/$cid"
+        echo "$cid"
+        ;;
+    cp)
+        src="$1"
+        cid="${src%%:*}"
+        path="${src#*:}"
+        [[ -f "$STUB_DIR/scratch/$cid" ]] || { echo "no such container" >&2; exit 125; }
+        root="$STUB_DIR/images/$(cat "$STUB_DIR/scratch/$cid")/rootfs"
+        [[ -e "$root$path" ]] || { echo "no such file: $path" >&2; exit 125; }
+        tar -C "$(dirname "$root$path")" -cf - "$(basename "$path")"
+        ;;
+    rm)
+        for a in "$@"; do
+            [[ "$a" == -* ]] && continue
+            rm -f "$STUB_DIR/scratch/$a"
+        done
+        ;;
+    top)
+        name="$1"
+        [[ -f "$STUB_DIR/containers/$name/top" ]] || { echo "no such container $name" >&2; exit 125; }
+        cat "$STUB_DIR/containers/$name/top"
+        ;;
+    pull)
+        echo "stub: pull refused" >&2
+        exit 125
+        ;;
+    run)
+        echo "stub: podman run must never be used" >&2
+        exit 99
+        ;;
+    *)
+        echo "stub: unsupported command: $cmd" >&2
+        exit 2
+        ;;
+esac
