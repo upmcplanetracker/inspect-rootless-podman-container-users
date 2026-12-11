@@ -27,7 +27,7 @@ Scratch containers are labelled with the run that made them. If a run is killed 
 
 ### How containers are matched to units
 
-1. The `PODMAN_SYSTEMD_UNIT` label that Podman puts on containers started by systemd. This handles `ContainerName=` specifiers such as `%N` and template units (`foo@.container` reports every running instance).
+1. The `PODMAN_SYSTEMD_UNIT` label that Podman puts on containers started by systemd (read with `podman container inspect`, because `podman ps --format {{.Labels}}` is a map on Podman 5.x but a flat string on 6.x). This handles `ContainerName=` specifiers such as `%N` and template units (`foo@.container` reports every running instance).
 2. If no container has that label, `ContainerName=` is tried, or Quadlet's default name `systemd-<unit>` when `ContainerName=` isn't set.
 
 For a running container, the image it is **actually running** is inspected, even if its tag has since been pulled to a newer image or removed. When the tag has moved on, the result is marked `image updated since start` (the container needs a restart to pick up the new image).
@@ -199,7 +199,7 @@ Logging detail to: /home/user/.local/share/inspect-container-users/inspect-20260
 
 ## Requirements
 
-- [Podman](https://podman.io/) 5.x or newer (rootless or rootful)
+- [Podman](https://podman.io/) 5.x or 6.x (rootless or rootful)
 - Bash 4.4+
 - GNU coreutils (`timeout`, `stat`, `truncate`, `mktemp`), `find`, GNU `tar`, `awk` (mawk or gawk)
 - Images of running containers are always present locally. For units that aren't running, use `-p/--pull` to fetch missing images.
