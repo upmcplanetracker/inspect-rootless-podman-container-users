@@ -373,6 +373,21 @@ test_default_search_paths() {
     teardown
 }
 
+test_labels_via_inspect() {
+    echo "Unit labels come from 'container inspect' (ps {{.Labels}} is a string on Podman 6.x)"
+    setup
+    mk_image docker.io/acme/app:1 sha256p6 "" appuser
+    mk_container app-ctr app.service running sha256p6 "1000  101000"
+    unit app.container $'[Container]\nImage=docker.io/acme/app:1\nContainerName=%N-ctr'
+    printf 'k' > "$STUB_DIR/scratch/orphan"; printf '999999999:1' > "$STUB_DIR/scratch/orphan.owner"
+    run_script "$T/units"
+    assert_eq "$RC" "0" "runs when ps cannot index .Labels"
+    assert_contains "$(bucket 'Running as non-root')" "app-ctr (unit: app.container" "matched by label via inspect"
+    assert_not_contains "$(cat "$STUB_DIR/calls.log")" "index .Labels" "ps never indexes .Labels"
+    assert_contains "$ERR" "removed 1 scratch container(s)" "orphan sweep works too"
+    teardown
+}
+
 test_podman_warnings_not_parsed() {
     echo "podman WARN lines on stderr are never parsed as data"
     setup

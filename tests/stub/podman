@@ -2,8 +2,9 @@
 #
 # Minimal podman stand-in for tests. State lives in $STUB_DIR:
 #
-#   ps.txt                       lines for `podman ps -a --format ...`
-#                                (name|PODMAN_SYSTEMD_UNIT|state|image-id)
+#   ps.txt                       containers: name|PODMAN_SYSTEMD_UNIT|state|image-id
+#                                (the unit label is only served by `container
+#                                inspect`, as on Podman 6.x)
 #   images/<key>/rootfs/         image filesystem (key = ref or ID, with
 #                                '/', ':' and '@' replaced by '_')
 #   images/<key>/id              full image ID
@@ -99,8 +100,31 @@ image_inspect() {
 }
 
 container_inspect() {
-    local fmt name row state image
+    local fmt name row state image ref rc=0 unit
     fmt="$(get_format "$@")"
+    case "$fmt" in
+        *Config.Labels*)
+            # Labels, like Podman 6.x: only available through inspect
+            # (`ps --format '{{.Labels}}'` is a flat string there). Takes any
+            # number of refs; unknown refs fail but the rest are printed.
+            local -a refs=()
+            local skip=false a
+            for a in "$@"; do
+                if $skip; then skip=false; continue; fi
+                case "$a" in --format) skip=true ;; -*) ;; *) refs+=("$a") ;; esac
+            done
+            for ref in "${refs[@]}"; do
+                if [[ -f "$STUB_DIR/scratch/$ref" ]]; then
+                    printf '%s|%s\n' "$ref" "$(cat "$STUB_DIR/scratch/$ref.owner" 2>/dev/null)"
+                elif name="$(ctr_name "$ref")"; then
+                    IFS='|' read -r unit _ _ <<<"$(ps_row "$name")"
+                    printf '%s|%s\n' "$(ctr_field "$name" id "id-$name")" "$unit"
+                else
+                    echo "Error: no such container $ref" >&2; rc=125
+                fi
+            done
+            exit "$rc" ;;
+    esac
     name="$(ctr_name "$(last_arg "$@")")" \
         || { echo "Error: no such container $(last_arg "$@")" >&2; exit 125; }
     row="$(ps_row "$name")"
@@ -121,14 +145,24 @@ container_inspect() {
 cmd="${1:-}"; shift || true
 case "$cmd" in
     ps)
+        # Podman 6.x renders .Labels in ps templates as a flat string.
+        if [[ "$*" == *"index .Labels"* ]]; then
+            echo 'Error: template: ps:1:24: executing "ps" at <index .Labels "X">: error calling index: cannot index slice/array with type string' >&2
+            exit 125
+        fi
         if [[ "$*" == *--filter* ]]; then
-            # Only the scratch-label filter is used by the script.
+            # Only the scratch-label filter is used by the script; --format
+            # is '{{.ID}}'. (Labels are deliberately not offered here.)
             for f in "$STUB_DIR"/scratch/*; do
                 [[ -f "$f" && "$f" != *.owner ]] || continue
-                printf '%s|%s\n' "$(basename "$f")" "$(cat "$f.owner" 2>/dev/null)"
+                basename "$f"
             done
         else
-            cat "$STUB_DIR/ps.txt" 2>/dev/null
+            # name|id|state|image-id (ps.txt holds name|unit|state|image-id)
+            while IFS='|' read -r n _ st im; do
+                [[ -n "$n" ]] || continue
+                printf '%s|%s|%s|%s\n' "$n" "$(ctr_field "$n" id "id-$n")" "$st" "$im"
+            done < "$STUB_DIR/ps.txt"
         fi
         ;;
     image)

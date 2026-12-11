@@ -280,6 +280,21 @@ proc_identity() {
     printf '%s:%s' "$pid" "${f[19]}"
 }
 
+# Print "<full id>|<value of label KEY>" for each container ref given.
+# Labels come from `container inspect` (.Config.Labels is a map in every
+# Podman version); `ps --format '{{.Labels}}'` is a map in 5.x but a flat
+# string in 6.x, so indexing it breaks across versions. A ref that vanished
+# makes podman exit non-zero but the others are still printed, so the exit
+# status is ignored; callers treat a missing line as "no label".
+# Usage: container_labels key ref...
+container_labels() {
+    local key="$1"
+    shift
+    [[ $# -gt 0 ]] || return 0
+    pm container inspect --format "{{.ID}}|{{index .Config.Labels \"$key\"}}" "$@" 2>/dev/null
+    return 0
+}
+
 # Remove scratch containers by owner label.
 #   self:  every scratch container of this run, including one whose
 #          `podman create` was interrupted before its ID was recorded.
@@ -287,10 +302,14 @@ proc_identity() {
 #          OOM, reboot). A concurrent run's containers are left alone.
 # Usage: sweep_scratch self|stale
 sweep_scratch() {
-    local which="$1" out id owner pid
-    local -a ids=()
-    out="$(pm ps -a --filter "label=$SCRATCH_LABEL" \
-        --format "{{.ID}}|{{index .Labels \"$OWNER_LABEL_KEY\"}}" 2>/dev/null)" || return 0
+    local which="$1" out id owner pid err="$RUN_TMP/sweep.err"
+    local -a ids=() cands=()
+    if ! out="$(pm ps -a --no-trunc --filter "label=$SCRATCH_LABEL" --format '{{.ID}}' 2>"$err")"; then
+        warn "could not list scratch containers to clean up: $(head -n1 "$err")"
+        return 0
+    fi
+    mapfile -t cands <<<"$out"
+    [[ -n "${cands[*]}" ]] || return 0
     while IFS='|' read -r id owner; do
         [[ -n "$id" ]] || continue
         if [[ "$which" == self ]]; then
@@ -303,19 +322,11 @@ sweep_scratch() {
             fi
             ids+=("$id")
         fi
-    done <<<"$out"
+    done < <(container_labels "$OWNER_LABEL_KEY" "${cands[@]}")
     [[ ${#ids[@]} -gt 0 ]] || return 0
     pm rm -f -v "${ids[@]}" >/dev/null 2>&1
     if [[ "$which" == stale ]]; then
         warn "removed ${#ids[@]} scratch container(s) left behind by an interrupted earlier run"
-    fi
-}
-
-# Remove the current scratch container (if any), including its volumes.
-scratch_remove() {
-    if [[ -n "$SCRATCH_CID" ]]; then
-        pm rm -f -v "$SCRATCH_CID" >/dev/null 2>&1
-        SCRATCH_CID=""
     fi
 }
 
@@ -595,18 +606,26 @@ resolve_image() {
 
 # Snapshot all containers once: name, systemd unit label, state, image ID.
 load_containers() {
-    local out n u s i err="$RUN_TMP/ps.err"
+    local out n i id s im err="$RUN_TMP/ps.err" ref u
+    local -A unit_of=()
+    local -a ids=()
     # stderr kept apart: podman WARN lines must not be parsed as containers.
     out="$(pm ps -a --no-trunc \
-        --format '{{.Names}}|{{index .Labels "PODMAN_SYSTEMD_UNIT"}}|{{.State}}|{{.ImageID}}' 2>"$err")" \
+        --format '{{.Names}}|{{.ID}}|{{.State}}|{{.ImageID}}' 2>"$err")" \
         || die "podman ps failed: $(<"$err")"
-    while IFS='|' read -r n u s i; do
+    while IFS='|' read -r n id s im; do
         [[ -z "$n" ]] && continue
         PS_NAME+=("$n")
-        PS_UNIT+=("$u")
         PS_STATE+=("$s")
-        PS_IMAGE+=("$i")
+        PS_IMAGE+=("$im")
+        ids+=("$id")
     done <<<"$out"
+    while IFS='|' read -r ref u; do
+        [[ -n "$ref" ]] && unit_of[$ref]="$u"
+    done < <(container_labels PODMAN_SYSTEMD_UNIT "${ids[@]}")
+    for i in "${!ids[@]}"; do
+        PS_UNIT[i]="${unit_of[${ids[i]}]:-}"
+    done
 }
 
 # Print the PS_* indexes of the container(s) belonging to a unit.
