@@ -15,11 +15,15 @@ At the end, containers are sorted into these groups:
 - **Stopped** / not running
 - **Unknown** / check failed
 
-When root is seen at runtime, the script also looks through the image's entrypoint and init scripts and the container's environment for known privilege-drop setups: PUID/PGID (linuxserver.io-style s6-overlay images), or `setpriv` / `gosu` / `su-exec` / `s6-setuidgid` style drops. It reports which one it found.
+When root is seen at runtime, the script also looks through the image's entrypoint and init scripts and the container's environment for known privilege-drop setups: PUID/PGID (linuxserver.io-style s6-overlay images), or `setpriv` / `gosu` / `su-exec` / `s6-setuidgid` style drops. It reports which one it found. Symlinked scripts are followed inside the image, and a bare `Entrypoint` name (e.g. `docker-entrypoint.sh`) is looked up in the image's `PATH`. If any source can't be read, the mechanism is reported as `unknown (probe incomplete)` rather than "nothing found".
+
+A container that started less than 2 minutes ago and shows root is tagged `started Ns ago`: root may only be startup work before a privilege drop, so re-run later.
 
 ### Safe by design
 
-Nothing from the images is ever run. To read files from an image, the script creates a scratch container that is **never started**: networking is off, pulls are disabled, image volumes are ignored, and the entrypoint is replaced with one that doesn't exist. Files are copied out with `podman cp`, and the scratch container and its volumes are removed straight away, including on Ctrl-C. Every podman call has a timeout.
+Nothing from the images is ever run. To read files from an image, the script creates a scratch container that is **never started**: networking is off, pulls are disabled, image volumes are ignored, and the entrypoint is replaced with one that doesn't exist. Files are copied out with `podman cp`, and the scratch container and its volumes are removed straight away, including on Ctrl-C. Every podman call has a timeout and gets no stdin, so it can't hang on a prompt.
+
+Scratch containers are labelled with the run that made them. If a run is killed hard (`kill -9`, OOM, reboot), the next run removes its leftovers and says so. Scratch containers of a run that is still going are left alone.
 
 ### How containers are matched to units
 
@@ -28,15 +32,18 @@ Nothing from the images is ever run. To read files from an image, the script cre
 
 For a running container, the image it is **actually running** is inspected, even if its tag has since been pulled to a newer image or removed. When the tag has moved on, the result is marked `image updated since start` (the container needs a restart to pick up the new image).
 
+Each container is re-inspected right before it is checked and from then on addressed by ID. If it was restarted, stopped or removed during the audit, it is reported as `changed during audit` or `disappeared during audit -- re-run` instead of mixing data from two containers.
+
 ### Unit-file handling
 
 Unit files are read the way systemd and Quadlet read them:
 - Keys are only read from the right section (`[Container]`, `[Image]`, `[Build]`).
 - If a key is set more than once, the last value wins.
-- Drop-ins in `<unit>.container.d/*.conf` and `container.d/*.conf` are applied.
+- Drop-ins are applied from `<unit>.container.d/`, the dash-truncated `foo-.container.d/` / `foo-bar-.container.d/` (for `foo-bar-baz.container`), and `container.d/`. Same-named files: the more specific directory wins. Files are applied in byte order, whatever your locale.
 - Lines ending in `\` are joined to the next line, and surrounding quotes are removed.
 - Only whole lines starting with `#` or `;` are comments.
 - `Image=foo.image` and `Image=foo.build` are followed to the image named in that `.image` or `.build` unit.
+- A unit whose file or drop-in can't be read goes to **Unknown** instead of being checked with partial settings. Directories that can't be scanned are reported as warnings.
 
 ## Installation
 
@@ -65,7 +72,7 @@ inspect-container-users [options] [--] [quadlet_dir ...]
 | Flag | Long form | Description |
 |------|-----------|-------------|
 | `-q` | `--quiet` | Hide per-container detail. Shows a progress bar (only on a terminal) and prints just the summary. |
-| `-l` | `--log-to-file` | Also write all per-container detail to a timestamped log file (mode `0600`). The summary still prints to stdout. |
+| `-l` | `--log-to-file` | Also write all per-container detail to a log file (mode `0600`) named `inspect-<UTC time>-<random>.log`, so runs never overwrite each other. The log starts with a `# Started:` line and ends with `# Run completed:` or `# RUN INCOMPLETE: ...`. The summary still prints to stdout. |
 | | `--log-dir DIR` | Write the log file to `DIR`. Turns on `-l`. |
 | `-p` | `--pull` | Pull images that are missing locally for units that aren't running, so their `/etc/passwd` and `Config.User` can be shown. Running containers never need this. |
 | `-h` | `--help` | Show help and exit. |
@@ -88,9 +95,21 @@ With no directory given, the same paths Quadlet uses are scanned, highest priori
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `ICU_LOG_DIR` | `~/.local/share/inspect-container-users` | Where log files go when using `--log-to-file`. |
-| `ICU_PODMAN_TIMEOUT` | `60` | Seconds allowed for each podman call. |
-| `ICU_PULL_TIMEOUT` | `600` | Seconds allowed for each `podman pull`. |
+| `ICU_PODMAN_TIMEOUT` | `60` | Seconds allowed for each podman call. Must be a positive whole number. |
+| `ICU_PULL_TIMEOUT` | `600` | Seconds allowed for each `podman pull`. Must be a positive whole number. |
 | `LOG_DIR` | | **Deprecated.** Still used if `ICU_LOG_DIR` and `--log-dir` aren't set, but prints a warning. The name is too generic and clashes with other tools. |
+
+If `HOME` is unset (some services, `env -i`), it is taken from the passwd database.
+
+### Exit status
+
+| Code | Meaning |
+|------|---------|
+| `0` | Audit finished |
+| `1` | Fatal error (podman missing, bad environment value, no units found, ...) |
+| `2` | Usage error |
+| `3` | Audit finished, but writing the log file failed (e.g. disk full); the log is incomplete |
+| `129` / `130` / `141` / `143` | Interrupted by SIGHUP / SIGINT / SIGPIPE / SIGTERM |
 
 ## Examples
 
@@ -162,7 +181,7 @@ With `--quiet` on a terminal, a progress bar is shown while scanning:
 
 ```
 Found 12 unit file(s) in: /home/user/.config/containers/systemd
-Logging detail to: /home/user/.local/share/inspect-container-users/inspect-20260722_143531.log
+Logging detail to: /home/user/.local/share/inspect-container-users/inspect-20260722T183531Z-k3Xq9a.log
 
   [===============               ]  50% (6/12) plex
 ```
@@ -180,10 +199,11 @@ Logging detail to: /home/user/.local/share/inspect-container-users/inspect-20260
 
 ## Requirements
 
-- [Podman](https://podman.io/) (rootless or rootful)
+- [Podman](https://podman.io/) 5.x or newer (rootless or rootful)
 - Bash 4.4+
-- GNU coreutils (`timeout`), `find`, `tar`, `awk` (mawk or gawk)
+- GNU coreutils (`timeout`, `stat`, `truncate`, `mktemp`), `find`, GNU `tar`, `awk` (mawk or gawk)
 - Images of running containers are always present locally. For units that aren't running, use `-p/--pull` to fetch missing images.
+- Linux `/proc` (used to tell a finished run's scratch containers from a running one's)
 
 ## Development
 
@@ -194,4 +214,4 @@ tests/run-tests.sh
 shellcheck -x inspect-container-users tests/run-tests.sh tests/stub/podman
 ```
 
-CI runs both on every push and pull request.
+Run the suite as a normal user too: the unreadable-file and default-search-path tests are skipped as root.

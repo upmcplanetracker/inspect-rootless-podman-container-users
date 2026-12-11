@@ -24,7 +24,7 @@ T=""
 setup() {
     T="$(mktemp -d)"
     export STUB_DIR="$T/stub"
-    mkdir -p "$STUB_DIR/images" "$STUB_DIR/containers" "$T/units" "$T/home"
+    mkdir -p "$STUB_DIR/images" "$STUB_DIR/containers" "$STUB_DIR/scratch" "$T/units" "$T/home"
     : > "$STUB_DIR/ps.txt"
 }
 
@@ -76,6 +76,31 @@ run_script() {
         XDG_CONFIG_HOME="$T/home/.config" "$SCRIPT" "$@" 2>"$T/stderr")"
     RC=$?
     ERR="$(cat "$T/stderr")"
+}
+
+# Like run_script, with extra environment: run_env VAR=x ... -- args...
+run_env() {
+    local -a envs=()
+    while [[ $# -gt 0 && "$1" != -- ]]; do envs+=("$1"); shift; done
+    shift
+    OUT="$(env PATH="$STUB_BIN:$PATH" HOME="$T/home" XDG_RUNTIME_DIR="$T/run" \
+        XDG_CONFIG_HOME="$T/home/.config" "${envs[@]}" "$SCRIPT" "$@" 2>"$T/stderr")"
+    RC=$?
+    ERR="$(cat "$T/stderr")"
+}
+
+# Same "<pid>:<starttime>" identity the script uses for scratch owners.
+proc_identity() {
+    local stat rest
+    local -a f
+    stat="$(<"/proc/$1/stat")" || return 1
+    rest="${stat##*) }"
+    read -r -a f <<<"$rest"
+    printf '%s:%s' "$1" "${f[19]}"
+}
+
+scratch_count() {
+    find "$STUB_DIR/scratch" -type f ! -name '*.owner' | wc -l | tr -d ' '
 }
 
 ok()   { PASS=$((PASS + 1)); printf '  ok   %s\n' "$1"; }
@@ -345,6 +370,263 @@ test_default_search_paths() {
     assert_eq "$RC" "0" "runs with no directory argument"
     assert_contains "$OUT" "Found 1 unit file(s)" "duplicate name counted once"
     assert_contains "$(bucket 'Running as non-root')" "s (unit: s.container" "higher-priority dir wins"
+    teardown
+}
+
+test_podman_warnings_not_parsed() {
+    echo "podman WARN lines on stderr are never parsed as data"
+    setup
+    mk_image docker.io/acme/r:1 sha256w1 "" r
+    mk_container r r.service running sha256w1 "root  $ME"
+    unit r.container $'[Container]\nImage=docker.io/acme/r:1\nContainerName=r'
+    run_env STUB_WARN=1 -- "$T/units"
+    assert_eq "$RC" "0" "run succeeds"
+    assert_contains "$(bucket 'Running ONLY as root')" "r (unit: r.container" "root-only stays root-only"
+    assert_not_contains "$(bucket 'Running as root + other users')" "r (unit:" "header not taken for a user"
+    assert_not_contains "$OUT" "level=warning" "warning not shown as data (Config.User etc.)"
+    teardown
+}
+
+test_log_naming_and_markers() {
+    echo "Logs: UTC names, never overwritten, start/complete markers"
+    setup
+    mk_image docker.io/acme/c:1 sha256l1 "" c
+    mk_container c c.service running sha256l1 "c  100999"
+    unit c.container $'[Container]\nImage=docker.io/acme/c:1\nContainerName=c'
+    run_script -q --log-dir "$T/logs" "$T/units"
+    run_script -q --log-dir "$T/logs" "$T/units"
+    assert_eq "$(find "$T/logs" -name '*.log' | wc -l | tr -d ' ')" "2" "back-to-back runs keep both logs"
+    local names; names="$(find "$T/logs" -name '*.log' -printf '%f\n')"
+    assert_eq "$(grep -cE '^inspect-[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9]{6}\.log$' <<<"$names")" "2" "UTC timestamped, unique suffix"
+    local log; log="$(find "$T/logs" -name '*.log' | head -n1)"
+    assert_contains "$(cat "$log")" "# Started:" "start marker"
+    assert_contains "$(cat "$log")" "# Run completed:" "completion marker"
+    teardown
+}
+
+test_interrupted_run() {
+    echo "SIGTERM mid-run: log marked incomplete, scratch containers removed"
+    setup
+    mk_image docker.io/acme/s:1 sha256i1 "" s
+    mk_container slow slow.service running sha256i1 "root  $ME"
+    echo 2 > "$STUB_DIR/containers/slow/top_sleep"
+    unit slow.container $'[Container]\nImage=docker.io/acme/s:1\nContainerName=slow'
+    PATH="$STUB_BIN:$PATH" HOME="$T/home" XDG_RUNTIME_DIR="$T/run" \
+        "$SCRIPT" -q --log-dir "$T/logs" "$T/units" >/dev/null 2>&1 &
+    local pid=$! rc _
+    for _ in $(seq 50); do
+        grep -q '^top ' "$STUB_DIR/calls.log" 2>/dev/null && break
+        sleep 0.1
+    done
+    kill -TERM "$pid"
+    wait "$pid"; rc=$?
+    assert_eq "$rc" "143" "exit status 143"
+    assert_contains "$(cat "$T"/logs/*.log)" "RUN INCOMPLETE: interrupted by SIGTERM" "log marked incomplete"
+    assert_not_contains "$(cat "$T"/logs/*.log)" "Run completed" "no completion marker"
+    assert_eq "$(scratch_count)" "0" "scratch container removed"
+    teardown
+}
+
+test_stale_scratch_sweep() {
+    echo "Scratch containers of dead runs are removed; a live run's are kept"
+    setup
+    mk_image docker.io/acme/c:1 sha256s1 "" c
+    mk_container c c.service running sha256s1 "c  100999"
+    unit c.container $'[Container]\nImage=docker.io/acme/c:1\nContainerName=c'
+    sleep 30 & local live=$!
+    printf 'k' > "$STUB_DIR/scratch/deadrun";  printf '999999999:1' > "$STUB_DIR/scratch/deadrun.owner"
+    printf 'k' > "$STUB_DIR/scratch/legacy";   : > "$STUB_DIR/scratch/legacy.owner"
+    printf 'k' > "$STUB_DIR/scratch/liverun";  proc_identity "$live" > "$STUB_DIR/scratch/liverun.owner"
+    printf 'k' > "$STUB_DIR/scratch/reused";   printf '%s:1' "$live" > "$STUB_DIR/scratch/reused.owner"
+    run_script -q "$T/units"
+    kill "$live" 2>/dev/null; wait "$live" 2>/dev/null
+    assert_contains "$ERR" "removed 3 scratch container(s)" "orphans reported"
+    assert_eq "$(scratch_count)" "1" "only the live run's container left"
+    if [[ -f "$STUB_DIR/scratch/liverun" ]]; then ok "live owner kept"; else bad "live owner kept"; fi
+    teardown
+}
+
+test_read_errors_not_missing() {
+    echo "podman cp errors are reported, not treated as missing files"
+    setup
+    mk_image docker.io/acme/e:1 sha256e1 "" e
+    mk_container e e.service running sha256e1 "root  $ME"
+    unit e.container $'[Container]\nImage=docker.io/acme/e:1\nContainerName=e'
+    : > "$STUB_DIR/cp_error"
+    run_script "$T/units"
+    assert_contains "$OUT" "(failed to read /etc/passwd from image: Error: copier" "passwd read error shown"
+    assert_contains "$(bucket 'Running ONLY as root')" "mechanism: unknown (probe incomplete)" "probe marked incomplete"
+    rm -f "$STUB_DIR/cp_error"
+    run_script "$T/units"
+    assert_not_contains "$(bucket 'Running ONLY as root')" "probe incomplete" "missing files alone are not a probe failure"
+    teardown
+}
+
+test_symlinks_and_bare_entrypoint() {
+    echo "Probe follows in-image symlinks and resolves bare Entrypoint via PATH"
+    setup
+    # /docker-entrypoint.sh -> opt/real/entry.sh (relative link)
+    mk_image docker.io/acme/l:1 sha256y1 "" l
+    mkdir -p "$(img_root sha256y1)/opt/real"
+    printf '#!/bin/sh\nexec gosu app "$@"\n' > "$(img_root sha256y1)/opt/real/entry.sh"
+    ln -s opt/real/entry.sh "$(img_root sha256y1)/docker-entrypoint.sh"
+    mk_container l l.service running sha256y1 "root  $ME"
+    unit l.container $'[Container]\nImage=docker.io/acme/l:1\nContainerName=l'
+    # Entrypoint ["start-app"], found through the image's PATH
+    mk_image docker.io/acme/p:1 sha256y2 "" p
+    mkdir -p "$(img_root sha256y2)/opt/bin"
+    printf '#!/bin/sh\nexec setpriv --reuid=1000 "$@"\n' > "$(img_root sha256y2)/opt/bin/start-app"
+    printf 'start-app\n' > "$(img_meta sha256y2)/entrypoint"
+    printf 'PATH=/opt/bin:/usr/bin\n' > "$(img_meta sha256y2)/env"
+    mk_container p p.service running sha256y2 "root  $ME"
+    unit p.container $'[Container]\nImage=docker.io/acme/p:1\nContainerName=p'
+    # symlink loop must terminate
+    mk_image docker.io/acme/o:1 sha256y3 "" o
+    ln -s /start.sh "$(img_root sha256y3)/start.sh"
+    mk_container o o.service running sha256y3 "root  $ME"
+    unit o.container $'[Container]\nImage=docker.io/acme/o:1\nContainerName=o'
+    run_script "$T/units"
+    local ro; ro="$(bucket 'Running ONLY as root')"
+    assert_contains "$(grep '^  - l ' <<<"$ro")" "mechanism: setpriv/gosu" "symlinked entrypoint followed"
+    assert_contains "$(grep '^  - p ' <<<"$ro")" "mechanism: setpriv/gosu" "bare entrypoint resolved via PATH"
+    assert_contains "$(grep '^  - o ' <<<"$ro")" "mechanism: unknown (probe incomplete)" "symlink loop bounded"
+    assert_contains "$OUT" "too many levels of symbolic links" "loop reported"
+    teardown
+}
+
+test_image_exists_error() {
+    echo "'image exists' errors are not treated as a missing image (no pull)"
+    setup
+    unit q.container $'[Container]\nImage=docker.io/acme/q:1'
+    : > "$STUB_DIR/exists_error"
+    run_script -p "$T/units"
+    assert_contains "$(bucket 'Not running')" "image check failed" "reported as check failure"
+    assert_eq "$(grep -c '^pull' "$STUB_DIR/calls.log")" "0" "no pull attempted"
+    teardown
+}
+
+test_restart_during_audit() {
+    echo "Container changes between snapshot and check are detected; ID used"
+    setup
+    mk_image docker.io/acme/c:1 sha256r1 "" c
+    mk_container a a.service running sha256r1 "c  100999"
+    echo exited > "$STUB_DIR/containers/a/state"
+    mk_container b b.service running sha256r1 "c  100999"
+    : > "$STUB_DIR/containers/b/gone"
+    mk_container d d.service running sha256r1 "c  100999"
+    echo abc123 > "$STUB_DIR/containers/d/id"
+    unit a.container $'[Container]\nImage=docker.io/acme/c:1\nContainerName=a'
+    unit b.container $'[Container]\nImage=docker.io/acme/c:1\nContainerName=b'
+    unit d.container $'[Container]\nImage=docker.io/acme/c:1\nContainerName=d'
+    run_script "$T/units"
+    assert_contains "$(bucket 'Not running')" "a (unit: a.container) (image: docker.io/acme/c:1, state: exited, changed during audit)" "stopped since snapshot"
+    assert_contains "$(bucket 'Unknown')" "b (unit: b.container, container disappeared during audit -- re-run)" "gone since snapshot"
+    assert_contains "$(cat "$STUB_DIR/calls.log")" "top abc123 user huser" "top addressed by container ID"
+    teardown
+}
+
+test_recent_start_flagged() {
+    echo "Root seen right after start is flagged (epoch StartedAt, no TZ parsing)"
+    setup
+    mk_image docker.io/acme/c:1 sha256t1 "" c
+    mk_container fresh fresh.service running sha256t1 "root  $ME"
+    echo $(( $(date +%s) - 5 )) > "$STUB_DIR/containers/fresh/started"
+    mk_container old old.service running sha256t1 "root  $ME"
+    echo $(( $(date +%s) - 86400 )) > "$STUB_DIR/containers/old/started"
+    unit fresh.container $'[Container]\nImage=docker.io/acme/c:1\nContainerName=fresh'
+    unit old.container $'[Container]\nImage=docker.io/acme/c:1\nContainerName=old'
+    run_script "$T/units"
+    local ro; ro="$(bucket 'Running ONLY as root')"
+    assert_contains "$(grep '^  - fresh ' <<<"$ro")" ", started " "recent start in summary"
+    assert_not_contains "$(grep '^  - old ' <<<"$ro")" ", started " "old container not flagged"
+    assert_contains "$OUT" "Re-run later to confirm." "detail note"
+    teardown
+}
+
+test_env_validation() {
+    echo "Environment: bad timeouts fail fast; unset HOME does not crash"
+    setup
+    mk_image docker.io/acme/c:1 sha256v1 "" c
+    mk_container c c.service running sha256v1 "c  100999"
+    unit c.container $'[Container]\nImage=docker.io/acme/c:1\nContainerName=c'
+    run_env ICU_PODMAN_TIMEOUT=abc -- "$T/units"
+    assert_eq "$RC" "1" "non-numeric ICU_PODMAN_TIMEOUT exits 1"
+    assert_contains "$ERR" "ICU_PODMAN_TIMEOUT must be a positive whole number" "clear message"
+    run_env ICU_PULL_TIMEOUT=0 -- "$T/units"
+    assert_eq "$RC" "1" "ICU_PULL_TIMEOUT=0 rejected"
+    if [[ "$(id -u)" -ne 0 ]]; then
+        # Default rootless search paths need ~/.config: HOME comes from getent.
+        mkdir -p "$T/run/containers/systemd"
+        cp "$T/units/c.container" "$T/run/containers/systemd/"
+        OUT="$(env -u HOME -u XDG_CONFIG_HOME PATH="$STUB_BIN:$PATH" \
+            XDG_RUNTIME_DIR="$T/run" "$SCRIPT" -q 2>"$T/stderr")"
+        RC=$?; ERR="$(cat "$T/stderr")"
+        assert_eq "$RC" "0" "runs with HOME unset"
+        assert_not_contains "$ERR" "unbound variable" "no unbound-variable crash"
+        assert_contains "$(bucket 'Running as non-root')" "c (unit: c.container" "audit still done"
+    else
+        echo "  skip HOME check (root uses rootful search paths)"
+    fi
+    teardown
+}
+
+test_dash_truncated_dropins() {
+    echo "Drop-ins: foo-.container.d applies to foo-bar.container; specific wins"
+    setup
+    mk_image docker.io/acme/h:1 sha256d1 "" h
+    mk_container specific "" running sha256d1 "c  100999"
+    unit foo-bar.container $'[Container]\nImage=docker.io/wrong:1'
+    unit foo-.container.d/10-image.conf $'[Container]\nImage=docker.io/acme/h:1'
+    unit foo-.container.d/20-name.conf $'[Container]\nContainerName=general'
+    unit foo-bar.container.d/20-name.conf $'[Container]\nContainerName=specific'
+    unit foo-bar.container.d/nested/30.conf $'[Container]\nImage=docker.io/wrong:nested'
+    run_script "$T/units"
+    assert_contains "$OUT" "Image=:        docker.io/acme/h:1" "truncated-prefix drop-in applied"
+    assert_contains "$(bucket 'Running as non-root')" "specific (unit: foo-bar.container" "more specific same-name drop-in wins"
+    assert_not_contains "$OUT" "wrong:nested" "nested directory not treated as a drop-in"
+    teardown
+}
+
+test_dropin_order_is_bytewise() {
+    echo "Drop-in order is byte-wise (as Quadlet) regardless of locale"
+    local loc
+    loc="$(locale -a 2>/dev/null | grep -m1 -iE '^en_US\.utf-?8$')"
+    if [[ -z "$loc" ]]; then
+        echo "  skip (no en_US.UTF-8 locale installed)"
+        return
+    fi
+    setup
+    mk_image docker.io/acme/lower:1 sha256o1 "" lower
+    mk_container c c.service running sha256o1 "c  100999"
+    unit c.container $'[Container]\nImage=docker.io/wrong:1\nContainerName=c'
+    # byte order: B.conf < a.conf, so a.conf is applied last and wins
+    unit c.container.d/a.conf $'[Container]\nImage=docker.io/acme/lower:1'
+    unit c.container.d/B.conf $'[Container]\nImage=docker.io/acme/upper:1'
+    run_env LC_ALL="$loc" LANG="$loc" -- "$T/units"
+    assert_contains "$OUT" "Image=:        docker.io/acme/lower:1" "a.conf applied after B.conf"
+    teardown
+}
+
+test_unreadable_inputs() {
+    echo "Unreadable unit files and directories are reported, not skipped silently"
+    if [[ "$(id -u)" -eq 0 ]]; then
+        echo "  skip (root can read everything)"
+        return
+    fi
+    setup
+    mk_image docker.io/acme/c:1 sha256u1 "" c
+    mk_container c c.service running sha256u1 "c  100999"
+    unit c.container $'[Container]\nImage=docker.io/acme/c:1\nContainerName=c'
+    unit c.container.d/10-name.conf $'[Container]\nContainerName=other'
+    chmod 000 "$T/units/c.container.d/10-name.conf"
+    mkdir -p "$T/units/locked"
+    chmod 000 "$T/units/locked"
+    run_script "$T/units"
+    assert_contains "$(bucket 'Unknown')" "c (unit file or drop-in unreadable:" "unit with unreadable drop-in is unknown"
+    assert_not_contains "$(bucket 'Running as non-root')" "c (unit:" "not classified from partial config"
+    assert_contains "$ERR" "while scanning $T/units" "unreadable directory warned"
+    chmod 755 "$T/units/locked"
+    chmod 644 "$T/units/c.container.d/10-name.conf"
     teardown
 }
 

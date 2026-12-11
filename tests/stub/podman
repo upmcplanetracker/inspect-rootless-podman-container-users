@@ -9,17 +9,34 @@
 #   images/<key>/id              full image ID
 #   images/<key>/user            Config.User
 #   images/<key>/env             Config.Env, one per line
-#   images/<key>/entrypoint      Config.Entrypoint + Config.Cmd, one per line
-#   containers/<name>/top        output of `podman top <name> user huser`
+#   images/<key>/entrypoint      Config.Entrypoint, one per line
+#   images/<key>/cmd             Config.Cmd, one per line
+#   containers/<name>/top        output of `podman top <ctr> user huser`
 #   containers/<name>/env        container Config.Env, one per line
+#   containers/<name>/id         container ID (default: id-<name>)
+#   containers/<name>/state      live state, overriding ps.txt (models a
+#                                change after the ps snapshot)
+#   containers/<name>/started    StartedAt as Unix seconds (default: 1)
+#   containers/<name>/gone       container no longer exists
+#   containers/<name>/top_sleep  seconds `top` sleeps before answering
 #   calls.log                    every invocation is appended here
 #
-# Scratch containers are tracked in scratch/<cid> -> image key.
+# Failure switches (files in $STUB_DIR):
+#   cp_error       every `cp` fails with a non-ENOENT error
+#   exists_error   `image exists` fails with exit 125
+# STUB_WARN=1 makes every call print a podman-style WARN line to stderr.
+#
+# Scratch containers are tracked in scratch/<cid> -> image key, with the
+# owner label value in scratch/<cid>.owner.
 
 set -uo pipefail
 : "${STUB_DIR:?STUB_DIR not set}"
 mkdir -p "$STUB_DIR/scratch"
 printf '%s\n' "$*" >> "$STUB_DIR/calls.log"
+[[ -n "${STUB_WARN:-}" ]] && \
+    echo 'time="2026-01-01T00:00:00Z" level=warning msg="The cgroupv2 manager is set to systemd but there is no systemd user session available"' >&2
+
+readonly OWNER_KEY="io.github.upmcplanetracker.inspect-container-users.owner"
 
 key() { printf '%s' "$1" | tr '/:@' '___'; }
 img_dir() { printf '%s/images/%s' "$STUB_DIR" "$(key "$1")"; }
@@ -37,6 +54,32 @@ get_format() {
 
 last_arg() { printf '%s' "${!#}"; }
 
+# Map a container name or ID to its name; fails if unknown or gone.
+ctr_name() {
+    local want="$1" d n id
+    for d in "$STUB_DIR"/containers/*/; do
+        [[ -d "$d" ]] || continue
+        n="$(basename "$d")"
+        id="id-$n"
+        [[ -f "$d/id" ]] && id="$(<"$d/id")"
+        if [[ "$want" == "$n" || "$want" == "$id" ]]; then
+            [[ -e "$d/gone" ]] && return 1
+            printf '%s' "$n"
+            return 0
+        fi
+    done
+    return 1
+}
+
+ctr_field() { # name field default
+    local f="$STUB_DIR/containers/$1/$2"
+    if [[ -f "$f" ]]; then cat "$f"; else printf '%s' "$3"; fi
+}
+
+ps_row() { # name -> "unit|state|image" from ps.txt
+    awk -F'|' -v n="$1" '$1 == n { print $2 "|" $3 "|" $4; exit }' "$STUB_DIR/ps.txt"
+}
+
 image_inspect() {
     local fmt img d
     fmt="$(get_format "$@")"
@@ -45,22 +88,55 @@ image_inspect() {
     [[ -d "$d" ]] || { echo "Error: $img: image not known" >&2; exit 125; }
     case "$fmt" in
         *Config.User*)      cat "$d/user" 2>/dev/null; echo ;;
-        *Entrypoint*)       cat "$d/entrypoint" 2>/dev/null ;;
+        *Entrypoint*)
+            if [[ -f "$d/entrypoint" ]]; then sed 's/^/E /' "$d/entrypoint"; fi
+            if [[ -f "$d/cmd" ]]; then sed 's/^/C /' "$d/cmd"; fi
+            ;;
         *Config.Env*)       cat "$d/env" 2>/dev/null ;;
         *.Id*)              cat "$d/id" ;;
         *) echo "stub: unsupported image inspect format: $fmt" >&2; exit 2 ;;
     esac
 }
 
+container_inspect() {
+    local fmt name row state image
+    fmt="$(get_format "$@")"
+    name="$(ctr_name "$(last_arg "$@")")" \
+        || { echo "Error: no such container $(last_arg "$@")" >&2; exit 125; }
+    row="$(ps_row "$name")"
+    IFS='|' read -r _ state image <<<"$row"
+    state="$(ctr_field "$name" state "$state")"
+    case "$fmt" in
+        *Config.Env*)
+            cat "$STUB_DIR/containers/$name/env" 2>/dev/null ;;
+        *.ID*State.Status*)
+            printf '%s|%s|%s|%s\n' "$(ctr_field "$name" id "id-$name")" "$state" \
+                "$image" "$(ctr_field "$name" started 1)" ;;
+        *State.Status*)
+            printf '%s\n' "$state" ;;
+        *) echo "stub: unsupported container inspect format: $fmt" >&2; exit 2 ;;
+    esac
+}
+
 cmd="${1:-}"; shift || true
 case "$cmd" in
     ps)
-        cat "$STUB_DIR/ps.txt" 2>/dev/null
+        if [[ "$*" == *--filter* ]]; then
+            # Only the scratch-label filter is used by the script.
+            for f in "$STUB_DIR"/scratch/*; do
+                [[ -f "$f" && "$f" != *.owner ]] || continue
+                printf '%s|%s\n' "$(basename "$f")" "$(cat "$f.owner" 2>/dev/null)"
+            done
+        else
+            cat "$STUB_DIR/ps.txt" 2>/dev/null
+        fi
         ;;
     image)
         sub="$1"; shift
         case "$sub" in
-            exists)  [[ -d "$(img_dir "$1")" ]] ;;
+            exists)
+                [[ -e "$STUB_DIR/exists_error" ]] && { echo "Error: storage busy" >&2; exit 125; }
+                [[ -d "$(img_dir "$1")" ]] ;;
             inspect) image_inspect "$@" ;;
             *) echo "stub: unsupported: image $sub" >&2; exit 2 ;;
         esac
@@ -68,11 +144,7 @@ case "$cmd" in
     container)
         sub="$1"; shift
         case "$sub" in
-            inspect)
-                name="$(last_arg "$@")"
-                [[ -d "$STUB_DIR/containers/$name" ]] || exit 125
-                cat "$STUB_DIR/containers/$name/env" 2>/dev/null
-                ;;
+            inspect) container_inspect "$@" ;;
             *) echo "stub: unsupported: container $sub" >&2; exit 2 ;;
         esac
         ;;
@@ -80,28 +152,40 @@ case "$cmd" in
         img="$(last_arg "$@")"
         d="$(img_dir "$img")"
         [[ -d "$d" ]] || { echo "Error: $img: image not known" >&2; exit 125; }
+        owner=""
+        prev=""
+        for a in "$@"; do
+            [[ "$prev" == --label && "$a" == "$OWNER_KEY="* ]] && owner="${a#*=}"
+            prev="$a"
+        done
         cid="scratch$RANDOM$RANDOM"
         printf '%s' "$(key "$img")" > "$STUB_DIR/scratch/$cid"
+        printf '%s' "$owner" > "$STUB_DIR/scratch/$cid.owner"
         echo "$cid"
         ;;
     cp)
         src="$1"
         cid="${src%%:*}"
         path="${src#*:}"
-        [[ -f "$STUB_DIR/scratch/$cid" ]] || { echo "no such container" >&2; exit 125; }
+        [[ -e "$STUB_DIR/cp_error" ]] && { echo "Error: copier: get: storage layer is corrupt" >&2; exit 125; }
+        [[ -f "$STUB_DIR/scratch/$cid" ]] || { echo "Error: no such container $cid" >&2; exit 125; }
         root="$STUB_DIR/images/$(cat "$STUB_DIR/scratch/$cid")/rootfs"
-        [[ -e "$root$path" ]] || { echo "no such file: $path" >&2; exit 125; }
+        # Like podman: a symlink in the last component is archived as a link.
+        [[ -e "$root$path" || -L "$root$path" ]] \
+            || { echo "Error: \"$path\" could not be found on container $cid: no such file or directory" >&2; exit 125; }
         tar -C "$(dirname "$root$path")" -cf - "$(basename "$path")"
         ;;
     rm)
         for a in "$@"; do
             [[ "$a" == -* ]] && continue
-            rm -f "$STUB_DIR/scratch/$a"
+            rm -f "$STUB_DIR/scratch/$a" "$STUB_DIR/scratch/$a.owner"
         done
         ;;
     top)
-        name="$1"
-        [[ -f "$STUB_DIR/containers/$name/top" ]] || { echo "no such container $name" >&2; exit 125; }
+        name="$(ctr_name "$1")" || { echo "Error: no such container $1" >&2; exit 125; }
+        [[ "$(ctr_field "$name" state running)" == running ]] \
+            || { echo "Error: top can only be used on running containers" >&2; exit 125; }
+        [[ -f "$STUB_DIR/containers/$name/top_sleep" ]] && sleep "$(<"$STUB_DIR/containers/$name/top_sleep")"
         cat "$STUB_DIR/containers/$name/top"
         ;;
     pull)
