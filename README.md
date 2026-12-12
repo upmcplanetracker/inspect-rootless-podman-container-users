@@ -215,3 +215,7 @@ shellcheck -x inspect-container-users tests/run-tests.sh tests/stub/podman
 ```
 
 Run the suite as a normal user too: the unreadable-file and default-search-path tests are skipped as root.
+
+## Hobby project
+
+I'm a hobbyist. This isn't meant for sale, and I never intend to make money from this repository.
