@@ -3,12 +3,12 @@
 # Test suite for inspect-container-users. Uses tests/stub/podman instead of
 # a real Podman, so it runs anywhere (including CI) without containers.
 #
-# Usage: tests/run-tests.sh
+# Usage: tests/run-tests.sh [SCRIPT]
 
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-SCRIPT="$HERE/../inspect-container-users"
+SCRIPT="${1:-$HERE/../inspect-container-users}"
 STUB_BIN="$HERE/stub"
 ME="$(id -un)"
 
@@ -642,6 +642,160 @@ test_unreadable_inputs() {
     assert_contains "$ERR" "while scanning $T/units" "unreadable directory warned"
     chmod 755 "$T/units/locked"
     chmod 644 "$T/units/c.container.d/10-name.conf"
+    teardown
+}
+
+test_scratch_lifecycle() {
+    echo "Scratch containers are removed one by one; a failed create never reuses an old one"
+    setup
+    mk_image docker.io/acme/a:1 sha256z1 "" a
+    mkdir -p "$(img_root sha256z1)"
+    printf '#!/bin/sh\nexec gosu app "$@"\n' > "$(img_root sha256z1)/entrypoint.sh"
+    mk_container a a.service running sha256z1 "root  $ME"
+    mk_image docker.io/acme/b:1 sha256z2 "" b
+    mk_container b b.service running sha256z2 "root  $ME"
+    unit a.container $'[Container]\nImage=docker.io/acme/a:1\nContainerName=a'
+    unit b.container $'[Container]\nImage=docker.io/acme/b:1\nContainerName=b'
+    printf sha256z2 > "$STUB_DIR/create_error"
+    run_script "$T/units"
+    assert_not_contains "$ERR" "command not found" "no undefined functions"
+    assert_contains "$(grep '^  - b ' <<<"$OUT")" "mechanism: unknown (probe incomplete)" "b not judged by a's image"
+    rm "$STUB_DIR/create_error"; : > "$STUB_DIR/calls.log"
+    run_script "$T/units"
+    # Removed before the next one is created, not all at the end.
+    assert_eq "$(grep -oE '^(create|rm)' "$STUB_DIR/calls.log" | paste -sd' ' -)" "create rm create rm" "one scratch container at a time"
+    teardown
+}
+
+test_transient_restart() {
+    echo "A unit restarting during the first snapshot is checked again"
+    setup
+    mk_image docker.io/acme/c:1 sha256n1 "" c
+    mk_container gap gap.service running sha256n1 "c  100999"
+    mk_container ex ex.service running sha256n1 "c  100999"
+    cp "$STUB_DIR/ps.txt" "$STUB_DIR/ps2.txt"
+    printf 'ex|ex.service|exited|sha256n1\n' > "$STUB_DIR/ps.txt"
+    unit gap.container $'[Container]\nImage=docker.io/acme/c:1\nContainerName=gap'
+    unit ex.container $'[Container]\nImage=docker.io/acme/c:1\nContainerName=ex'
+    run_script "$T/units"
+    assert_contains "$(bucket 'Running as non-root')" "gap (unit:" "recreated container audited"
+    assert_contains "$(bucket 'Running as non-root')" "ex (unit:" "restarted container audited"
+    assert_contains "$(bucket 'Not running')" "(none)" "neither filed as stopped"
+    assert_eq "$RC" "0" "exit 0"
+    teardown
+}
+
+test_label_failure() {
+    echo "Failed label lookup is 'unknown', not 'no container'"
+    setup
+    mk_image docker.io/acme/c:1 sha256f1 "" c
+    mk_container custom app.service running sha256f1 "c  100999"
+    unit app.container $'[Container]\nImage=docker.io/acme/c:1\nContainerName=%p-x'
+    : > "$STUB_DIR/label_error"
+    run_script "$T/units"
+    assert_contains "$(bucket 'Unknown')" "labels could not be read" "reported as unknown"
+    assert_contains "$(bucket 'Not running')" "(none)" "not claimed to be stopped"
+    assert_eq "$RC" "4" "exit 4"
+    teardown
+}
+
+test_service_name() {
+    echo "ServiceName= is honored for labels and default names"
+    setup
+    mk_image docker.io/acme/c:1 sha256k1 "" c
+    mk_container one web-svc.service running sha256k1 "c  100999"
+    mk_container systemd-db-svc "" running sha256k1 "c  100999"
+    unit web.container $'[Container]\nImage=docker.io/acme/c:1\nServiceName=web-svc\nContainerName=%i'
+    unit db.container $'[Container]\nImage=docker.io/acme/c:1\nServiceName=db-svc'
+    run_script "$T/units"
+    assert_contains "$(bucket 'Running as non-root')" "one (unit: web.container" "matched by label"
+    assert_contains "$(bucket 'Running as non-root')" "systemd-db-svc (unit: db.container" "matched by default name"
+    teardown
+}
+
+test_dangling_and_unit_dirs() {
+    echo "Dangling unit symlinks are reported; QUADLET_UNIT_DIRS is honored"
+    setup
+    mk_image docker.io/acme/c:1 sha256g1 "" c
+    mk_container c c.service running sha256g1 "c  100999"
+    unit c.container $'[Container]\nImage=docker.io/acme/c:1\nContainerName=c'
+    ln -s /nonexistent/lost.container "$T/units/lost.container"
+    ln -s /dev/null "$T/units/masked.container"
+    run_env QUADLET_UNIT_DIRS="$T/units" --
+    assert_contains "$(bucket 'Running as non-root')" "c (unit:" "QUADLET_UNIT_DIRS scanned"
+    assert_contains "$(bucket 'Unknown')" "lost (unit file or drop-in unreadable" "dangling symlink reported"
+    assert_not_contains "$OUT" "masked" "unit masked with /dev/null ignored"
+    assert_eq "$RC" "4" "exit 4 when something is unknown"
+    teardown
+}
+
+test_cut_archive() {
+    echo "A cut-off podman cp archive is an error, not an empty file"
+    setup
+    mk_image docker.io/acme/c:1 sha256q1 "" c
+    mk_container c c.service running sha256q1 "root  $ME"
+    unit c.container $'[Container]\nImage=docker.io/acme/c:1\nContainerName=c'
+    : > "$STUB_DIR/cp_cut"
+    run_script "$T/units"
+    assert_contains "$OUT" "incomplete or invalid archive" "reported"
+    assert_not_contains "$OUT" "/etc/passwd is empty" "not claimed empty"
+    teardown
+}
+
+test_truncated_script() {
+    echo "An entrypoint script larger than the cap makes a negative probe inconclusive"
+    setup
+    mk_image docker.io/acme/c:1 sha256h1 "" c
+    { yes 'echo filler' | head -c 1100000; echo 'exec gosu app'; } > "$(img_root sha256h1)/entrypoint.sh"
+    mk_container c c.service running sha256h1 "root  $ME"
+    unit c.container $'[Container]\nImage=docker.io/acme/c:1\nContainerName=c'
+    run_script "$T/units"
+    assert_contains "$(bucket 'Running ONLY as root')" "unknown (probe incomplete)" "marked incomplete"
+    teardown
+}
+
+test_stdout_failure() {
+    echo "Failed writes to stdout give exit 3"
+    if [[ ! -w /dev/full ]]; then echo "  skip (no /dev/full)"; return; fi
+    setup
+    mk_image docker.io/acme/c:1 sha256j1 "" c
+    mk_container c c.service running sha256j1 "c  100999"
+    unit c.container $'[Container]\nImage=docker.io/acme/c:1\nContainerName=c'
+    PATH="$STUB_BIN:$PATH" HOME="$T/home" "$SCRIPT" "$T/units" >/dev/full 2>"$T/stderr"; RC=$?
+    assert_eq "$RC" "3" "exit 3"
+    assert_eq "$(grep -c 'writing to standard output failed' "$T/stderr")" "1" "reported once"
+    teardown
+}
+
+test_clock_step() {
+    echo "A start time in the future counts as a recent start"
+    setup
+    mk_image docker.io/acme/c:1 sha256m1 "" c
+    mk_container c c.service running sha256m1 "root  $ME"
+    echo $(( $(date +%s) + 3600 )) > "$STUB_DIR/containers/c/started"
+    unit c.container $'[Container]\nImage=docker.io/acme/c:1\nContainerName=c'
+    run_script "$T/units"
+    assert_contains "$(bucket 'Running ONLY as root')" "start time is in the future" "flagged"
+    teardown
+}
+
+test_interrupted_pull() {
+    echo "SIGTERM during a pull takes effect at once and stops the pull"
+    setup
+    unit q.container $'[Container]\nImage=docker.io/acme/q:1'
+    echo 47 > "$STUB_DIR/pull_sleep"
+    PATH="$STUB_BIN:$PATH" HOME="$T/home" "$SCRIPT" -q -p --log-dir "$T/logs" "$T/units" >/dev/null 2>&1 &
+    local pid=$! rc _ start
+    for _ in $(seq 50); do
+        grep -q '^pull ' "$STUB_DIR/calls.log" 2>/dev/null && break
+        sleep 0.1
+    done
+    sleep 0.3; start=$SECONDS
+    kill -TERM "$pid"; wait "$pid"; rc=$?
+    assert_eq "$rc" "143" "exit status 143"
+    if (( SECONDS - start < 5 )); then ok "ended promptly"; else bad "ended promptly" "$((SECONDS - start))s"; fi
+    if pgrep -f 'sleep 47' >/dev/null; then bad "pull stopped"; else ok "pull stopped"; fi
+    assert_contains "$(cat "$T"/logs/*.log)" "RUN INCOMPLETE: interrupted by SIGTERM" "log marked incomplete"
     teardown
 }
 

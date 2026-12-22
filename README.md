@@ -30,6 +30,8 @@ Scratch containers are labelled with the run that made them. If a run is killed 
 1. The `PODMAN_SYSTEMD_UNIT` label that Podman puts on containers started by systemd (read with `podman container inspect`, because `podman ps --format {{.Labels}}` is a map on Podman 5.x but a flat string on 6.x). This handles `ContainerName=` specifiers such as `%N` and template units (`foo@.container` reports every running instance).
 2. If no container has that label, `ContainerName=` is tried, or Quadlet's default name `systemd-<unit>` when `ContainerName=` isn't set.
 
+`ServiceName=` is honored in both steps. Units whose container isn't running are checked again at the end against a fresh container list, so a unit that was just restarting isn't reported as stopped. If a container's label can't be read, unmatched units go to **Unknown**.
+
 For a running container, the image it is **actually running** is inspected, even if its tag has since been pulled to a newer image or removed. When the tag has moved on, the result is marked `image updated since start` (the container needs a restart to pick up the new image).
 
 Each container is re-inspected right before it is checked and from then on addressed by ID. If it was restarted, stopped or removed during the audit, it is reported as `changed during audit` or `disappeared during audit -- re-run` instead of mixing data from two containers.
@@ -43,16 +45,14 @@ Unit files are read the way systemd and Quadlet read them:
 - Lines ending in `\` are joined to the next line, and surrounding quotes are removed.
 - Only whole lines starting with `#` or `;` are comments.
 - `Image=foo.image` and `Image=foo.build` are followed to the image named in that `.image` or `.build` unit.
-- A unit whose file or drop-in can't be read goes to **Unknown** instead of being checked with partial settings. Directories that can't be scanned are reported as warnings.
+- A unit whose file or drop-in can't be read (or is a dangling symlink) goes to **Unknown** instead of being checked with partial settings. Directories that can't be scanned are reported as warnings.
 
 ## Installation
 
 ```bash
-# Download to a directory in your PATH
-wget -O ~/.local/bin/inspect-container-users https://raw.githubusercontent.com/upmcplanetracker/inspect-rootless-podman-container-users/main/inspect-container-users
-
-# Make it executable
-chmod +x ~/.local/bin/inspect-container-users
+# Download to a directory in your PATH; the same command updates it
+cd ~/.local/bin && wget -O inspect-container-users.new https://raw.githubusercontent.com/upmcplanetracker/inspect-rootless-podman-container-users/main/inspect-container-users \
+  && chmod +x inspect-container-users.new && mv inspect-container-users.new inspect-container-users
 ```
 
 > Make sure `~/.local/bin` is in your `$PATH`. If not, add it to your shell profile:
@@ -87,13 +87,14 @@ Short options can be combined, e.g. `-ql`. An unknown option exits with status `
 
 With no directory given, the same paths Quadlet uses are scanned, highest priority first. If a unit file name appears in more than one place, only the first one is used, just as Quadlet does.
 
-- **rootless:** `$XDG_RUNTIME_DIR/containers/systemd`, `~/.config/containers/systemd`, `/etc/containers/systemd/users/$UID`, `/etc/containers/systemd/users`
+- **rootless:** `$XDG_RUNTIME_DIR/containers/systemd`, `~/.config/containers/systemd`, `/etc/containers/systemd/users/$UID`, `/etc/containers/systemd/users`, and the same two under `/usr/share/containers/systemd` (Podman 6)
 - **root:** `/run/containers/systemd`, `/etc/containers/systemd` (without `users/`), `/usr/share/containers/systemd`
 
 ### Environment variables
 
 | Variable | Default | Description |
 |----------|---------|-------------|
+| `QUADLET_UNIT_DIRS` | | Colon-separated directories to scan instead of the search paths, as in Quadlet itself. |
 | `ICU_LOG_DIR` | `~/.local/share/inspect-container-users` | Where log files go when using `--log-to-file`. |
 | `ICU_PODMAN_TIMEOUT` | `60` | Seconds allowed for each podman call. Must be a positive whole number. |
 | `ICU_PULL_TIMEOUT` | `600` | Seconds allowed for each `podman pull`. Must be a positive whole number. |
@@ -108,7 +109,8 @@ If `HOME` is unset (some services, `env -i`), it is taken from the passwd databa
 | `0` | Audit finished |
 | `1` | Fatal error (podman missing, bad environment value, no units found, ...) |
 | `2` | Usage error |
-| `3` | Audit finished, but writing the log file failed (e.g. disk full); the log is incomplete |
+| `3` | Audit finished, but writing to stdout or the log file failed (e.g. disk full); that output is incomplete |
+| `4` | Audit finished, but at least one unit is under **Unknown / check failed** |
 | `129` / `130` / `141` / `143` | Interrupted by SIGHUP / SIGINT / SIGPIPE / SIGTERM |
 
 ## Examples
