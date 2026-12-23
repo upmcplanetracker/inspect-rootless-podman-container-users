@@ -45,5 +45,7 @@ jobs:
         run: dnf install -y --setopt=install_weak_deps=False gawk tar findutils util-linux
       - name: Rootful
         run: bash tests/real-podman.sh
+      - name: Let the rootless user create cgroups, as systemd would
+        run: chown -R podman /sys/fs/cgroup
       - name: Rootless
         run: runuser -l podman -c "bash '$PWD/tests/real-podman.sh'"
