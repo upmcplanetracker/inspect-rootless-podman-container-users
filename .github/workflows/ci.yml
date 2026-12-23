@@ -48,4 +48,4 @@ jobs:
       - name: Let the rootless user create cgroups, as systemd would
         run: chown -R podman /sys/fs/cgroup
       - name: Rootless
-        run: runuser -l podman -c "bash '$PWD/tests/real-podman.sh'"
+        run: runuser -l podman -c "CGROUP_PARENT=/podman-test bash '$PWD/tests/real-podman.sh'"
