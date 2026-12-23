@@ -477,6 +477,21 @@ test_second_listing_fails() {
     teardown
 }
 
+test_unmatched_host_users() {
+    echo "Processes that podman cannot match to the host are not taken for the container's"
+    setup
+    mk_image docker.io/acme/c:1 sha256h1 "" c
+    mk_container c c.service running sha256h1 "nobody  ?" "root  ?" "12345  ?"
+    mk_container d d.service running sha256h1 "root  $ME" "1000  ?"
+    unit c.container $'[Container]\nImage=docker.io/acme/c:1\nContainerName=c'
+    unit d.container $'[Container]\nImage=docker.io/acme/c:1\nContainerName=d'
+    run_script -q "$T/units"
+    assert_eq "$RC" "4" "exit status 4"
+    assert_contains "$(bucket 'Unknown / check failed')" "c (unit: c.container, podman top matched no process" "no match at all: Unknown"
+    assert_contains "$(bucket 'Running as root + other users')" "d (unit: d.container" "one unmatched process: still judged"
+    teardown
+}
+
 test_stale_work_dir_sweep() {
     echo "Work directories of killed runs are removed; a live run's are kept"
     setup

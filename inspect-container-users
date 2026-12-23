@@ -1050,6 +1050,12 @@ inspect_running() {
     if [[ -z "$live_users" ]]; then
         detail "(no processes reported)"
         unknown_containers+=("$cname (unit: $unit, no processes reported)")
+    elif ! cut -f2 <<<"$pairs" | grep -qvxF '?'; then
+        # Rootless without a delegated cgroup: podman takes every process it
+        # can see for the container's, and finds none of them on the host.
+        detail "No process could be matched to a host user, so the list above is probably not"
+        detail "this container's. Check that your user has a systemd session (loginctl)."
+        unknown_containers+=("$cname (unit: $unit, podman top matched no process to a host user)")
     elif grep -qE '(^|,)(root|0)(,|$)' <<<"$live_users"; then
         # Does container root map straight onto the invoking host account?
         if awk -F'\t' -v u="$HOST_USER" -v id="$HOST_UID" \
