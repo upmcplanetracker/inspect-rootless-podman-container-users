@@ -42,7 +42,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install tools
-        run: dnf install -y --setopt=install_weak_deps=False gawk tar findutils
+        run: dnf install -y --setopt=install_weak_deps=False gawk tar findutils util-linux
       - name: Rootful
         run: bash tests/real-podman.sh
       - name: Rootless

@@ -32,11 +32,12 @@ setup() { "$@" >/dev/null || { echo "setup failed: $*"; exit 1; }; }
 
 run() { OUT="$("$HERE/../inspect-container-users" "$@" "$UNITS" 2>&1)"; RC=$?; }
 # unit NAME PODMAN-ARG... - write a unit and start the container Quadlet would.
+# The Podman image used in CI turns cgroups off, but `podman top` needs them.
 unit() {
     local name="$P-$1"; shift
     printf '[Container]\nImage=%s\n' "$IMAGE" > "$UNITS/$name.container"
     setup podman run -d --name "systemd-$name" --label "PODMAN_SYSTEMD_UNIT=$name.service" \
-        --network none "$@" "$IMAGE" sleep 600
+        --network none --cgroups enabled "$@" "$IMAGE" sleep 600
 }
 # bucket TITLE - the lines of the summary below TITLE.
 bucket() { awk -v t="$1" 'index($0, t " (") == 1 { f = 1; next } /^$/ { f = 0 } f' <<< "$OUT"; }
