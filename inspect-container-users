@@ -365,6 +365,21 @@ sweep_scratch() {
     fi
 }
 
+# Remove work directories of runs that were killed before they could clean up
+# (kill -9, OOM). They can hold the environment, and so the secrets, of a
+# container. A concurrent run's directory is left alone, as is one without a
+# readable owner.
+sweep_work_dirs() {
+    local d owner pid
+    for d in "${TMPDIR:-/tmp}"/inspect-container-users.*; do
+        [[ -d "$d" && ! -L "$d" && -O "$d" && -r "$d/owner" && "$d" != "$RUN_TMP" ]] || continue
+        owner="$(<"$d/owner")"
+        pid="${owner%%:*}"
+        [[ "$owner" =~ ^[0-9]+:[0-9]+$ && "$(proc_identity "$pid")" != "$owner" ]] || continue
+        rm -rf -- "$d" || warn "could not remove $d, left behind by an interrupted earlier run"
+    done
+}
+
 # Remove the current scratch container (if any), including its volumes. The ID
 # is forgotten even if removal fails, so a later read can never hit the wrong
 # image; sweep_scratch retries by label at the end of the run.
@@ -1035,6 +1050,12 @@ inspect_running() {
     if [[ -z "$live_users" ]]; then
         detail "(no processes reported)"
         unknown_containers+=("$cname (unit: $unit, no processes reported)")
+    elif ! cut -f2 <<<"$pairs" | grep -qvxF '?'; then
+        # Rootless without a delegated cgroup: podman takes every process it
+        # can see for the container's, and finds none of them on the host.
+        detail "No process could be matched to a host user, so the list above is probably not"
+        detail "this container's. Check that your user has a systemd session (loginctl)."
+        unknown_containers+=("$cname (unit: $unit, podman top matched no process to a host user)")
     elif grep -qE '(^|,)(root|0)(,|$)' <<<"$live_users"; then
         # Does container root map straight onto the invoking host account?
         if awk -F'\t' -v u="$HOST_USER" -v id="$HOST_UID" \
@@ -1153,6 +1174,7 @@ RUN_TMP="$(mktemp -d "${TMPDIR:-/tmp}/inspect-container-users.XXXXXX")" || die "
 LOG_FAIL_FLAG="$RUN_TMP/log.failed"
 OUT_FAIL_FLAG="$RUN_TMP/out.failed"
 OWNER_ID="$(proc_identity "$$")" || OWNER_ID="$$:unknown"
+printf '%s\n' "$OWNER_ID" > "$RUN_TMP/owner" 2>/dev/null    # for sweep_work_dirs
 PODMAN_READY=true
 trap cleanup EXIT
 trap 'on_signal INT 130' INT
@@ -1235,6 +1257,7 @@ status "Found ${#container_units[@]} unit file(s) in: ${searched% }"
 [[ -n "$LOGFILE" ]] && status "Logging detail to: $LOGFILE"
 status ""
 
+sweep_work_dirs
 sweep_scratch stale
 load_containers || die "$LOAD_ERR"
 
@@ -1337,11 +1360,21 @@ for unit in "${container_units[@]}"; do
     fi
 done
 if [[ ${#deferred[@]} -gt 0 ]]; then
-    load_containers || die "$LOAD_ERR"
+    snapshot_ok=true
+    if ! load_containers; then
+        # Keep what pass 1 found: it can be many minutes of work.
+        snapshot_ok=false
+        warn "$LOAD_ERR"
+    fi
     for unit in "${deferred[@]}"; do
         audited=$((audited + 1))
         [[ "$progress_eligible" == true ]] && progress_bar "$audited" "$total" "${unit%.container}"
-        audit_unit 2 "$unit"
+        if [[ "$snapshot_ok" == true ]]; then
+            audit_unit 2 "$unit"
+        else
+            log_write "Unit $unit: not running at first; the second container list failed"
+            unknown_containers+=("${unit%.container} (not running at first, and listing containers again failed -- re-run)")
+        fi
     done
 fi
 

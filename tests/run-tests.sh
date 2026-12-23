@@ -461,6 +461,56 @@ test_stale_scratch_sweep() {
     teardown
 }
 
+test_second_listing_fails() {
+    echo "A failed second container listing does not throw away what was already audited"
+    setup
+    mk_image docker.io/acme/a:1 sha256a1 "" a
+    mk_container a a.service running sha256a1 "a  100999"
+    unit a.container $'[Container]\nImage=docker.io/acme/a:1\nContainerName=a'
+    unit b.container $'[Container]\nImage=docker.io/acme/b:1\nContainerName=b'
+    : > "$STUB_DIR/ps2_error"
+    run_script -q "$T/units"
+    assert_eq "$RC" "4" "exit status 4"
+    assert_contains "$(bucket 'Running as non-root')" "a (unit: a.container" "first pass still reported"
+    assert_contains "$(bucket 'Unknown / check failed')" "b (not running at first" "deferred unit is Unknown"
+    assert_contains "$ERR" "database is locked" "podman's error shown"
+    teardown
+}
+
+test_unmatched_host_users() {
+    echo "Processes that podman cannot match to the host are not taken for the container's"
+    setup
+    mk_image docker.io/acme/c:1 sha256h1 "" c
+    mk_container c c.service running sha256h1 "nobody  ?" "root  ?" "12345  ?"
+    mk_container d d.service running sha256h1 "root  $ME" "1000  ?"
+    unit c.container $'[Container]\nImage=docker.io/acme/c:1\nContainerName=c'
+    unit d.container $'[Container]\nImage=docker.io/acme/c:1\nContainerName=d'
+    run_script -q "$T/units"
+    assert_eq "$RC" "4" "exit status 4"
+    assert_contains "$(bucket 'Unknown / check failed')" "c (unit: c.container, podman top matched no process" "no match at all: Unknown"
+    assert_contains "$(bucket 'Running as root + other users')" "d (unit: d.container" "one unmatched process: still judged"
+    teardown
+}
+
+test_stale_work_dir_sweep() {
+    echo "Work directories of killed runs are removed; a live run's are kept"
+    setup
+    mk_image docker.io/acme/c:1 sha256w1 "" c
+    mk_container c c.service running sha256w1 "c  100999"
+    unit c.container $'[Container]\nImage=docker.io/acme/c:1\nContainerName=c'
+    sleep 30 & local live=$! n
+    for n in dead live none; do mkdir -p "$T/tmp/inspect-container-users.$n"; done
+    echo 999999999:1 > "$T/tmp/inspect-container-users.dead/owner"
+    echo SECRET=x > "$T/tmp/inspect-container-users.dead/probe.env"
+    proc_identity "$live" > "$T/tmp/inspect-container-users.live/owner"
+    run_env TMPDIR="$T/tmp" -- -q "$T/units"
+    kill "$live" 2>/dev/null; wait "$live" 2>/dev/null
+    assert_eq "$RC" "0" "exit status 0"
+    assert_eq "$(cd "$T/tmp" && echo *)" "inspect-container-users.live inspect-container-users.none" \
+        "only the dead run's directory is gone"
+    teardown
+}
+
 test_read_errors_not_missing() {
     echo "podman cp errors are reported, not treated as missing files"
     setup

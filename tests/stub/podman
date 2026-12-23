@@ -30,6 +30,7 @@
 #   label_error    label lookups fail, as if podman timed out
 #   pull_sleep     seconds `pull` sleeps before failing
 #   ps2.txt        replaces ps.txt from the second container listing on
+#   ps2_error      the second container listing and later ones fail
 # STUB_WARN=1 makes every call print a podman-style WARN line to stderr.
 #
 # Scratch containers are tracked in scratch/<cid> -> image key, with the
@@ -164,6 +165,10 @@ case "$cmd" in
                 basename "$f"
             done
         else
+            if [[ -e "$STUB_DIR/ps2_error" ]] && [[ "$(grep -c '^ps .*Names' "$STUB_DIR/calls.log")" -gt 1 ]]; then
+                echo "Error: database is locked" >&2
+                exit 125
+            fi
             if [[ -e "$STUB_DIR/ps2.txt" ]] && [[ "$(grep -c '^ps .*Names' "$STUB_DIR/calls.log")" -gt 1 ]]; then
                 cp "$STUB_DIR/ps2.txt" "$STUB_DIR/ps.txt"
             fi
