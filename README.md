@@ -213,8 +213,10 @@ The test suite uses a stub `podman` (`tests/stub/podman`), so it needs no contai
 
 ```bash
 tests/run-tests.sh
-shellcheck -x inspect-container-users tests/run-tests.sh tests/stub/podman
+shellcheck -x inspect-container-users tests/run-tests.sh tests/stub/podman tests/real-podman.sh
 ```
+
+`tests/real-podman.sh` checks the report against a few containers on your real Podman, and removes them again. CI runs it on Podman 5 and 6.
 
 Run the suite as a normal user too: the unreadable-file and default-search-path tests are skipped as root.
 
