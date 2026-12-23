@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends shellcheck
+      - name: ShellCheck
+        run: shellcheck -S warning -x inspect-container-users tests/run-tests.sh tests/stub/podman tests/real-podman.sh
+      - name: Tests
+        run: bash tests/run-tests.sh
+
+  real-podman-rootful:
+    runs-on: ubuntu-latest
+    container:
+      image: quay.io/podman/stable:${{ matrix.podman }}
+      options: --privileged # Podman in a container
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        podman: [v5, v6] # newest release of each major version
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install tools
+        run: dnf install -y --setopt=install_weak_deps=False gawk tar findutils
+      - name: Tests
+        run: bash tests/real-podman.sh
+
+  # On the virtual machine itself: rootless containers need systemd for a cgroup.
+  real-podman-rootless:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Podman (5.x) and start a user session
+        run: |
+          sudo apt-get update && sudo apt-get install -y podman
+          sudo loginctl enable-linger "$USER"
+          {
+            echo "XDG_RUNTIME_DIR=/run/user/$UID"
+            echo "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$UID/bus"
+          } >> "$GITHUB_ENV"
+      - name: Rootless
+        run: bash tests/real-podman.sh
