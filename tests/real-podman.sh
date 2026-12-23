@@ -5,8 +5,8 @@
 #
 #   tests/real-podman.sh          (IMAGE=... to use another busybox image)
 #
-# Rootless without a systemd session, set CGROUP_PARENT to a cgroup path the
-# user may create; `podman top` lists foreign processes otherwise.
+# Rootless, this needs a systemd user session: without a cgroup of its own,
+# `podman top` lists foreign processes as the container's.
 #
 # Creates its own containers (Quadlet is imitated through the label it sets), named systemd-rp<pid>-*, and removes them again.
 # shellcheck disable=SC2046  # word splitting of container IDs is wanted
@@ -40,7 +40,7 @@ unit() {
     local name="$P-$1"; shift
     printf '[Container]\nImage=%s\n' "$IMAGE" > "$UNITS/$name.container"
     setup podman run -d --name "systemd-$name" --label "PODMAN_SYSTEMD_UNIT=$name.service" \
-        --network none --cgroups enabled ${CGROUP_PARENT:+--cgroup-parent "$CGROUP_PARENT"} "$@" "$IMAGE" sleep 600
+        --network none --cgroups enabled "$@" "$IMAGE" sleep 600
 }
 # bucket TITLE - the lines of the summary below TITLE.
 bucket() { awk -v t="$1" 'index($0, t " (") == 1 { f = 1; next } /^$/ { f = 0 } f' <<< "$OUT"; }

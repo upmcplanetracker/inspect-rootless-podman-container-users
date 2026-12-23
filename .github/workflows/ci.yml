@@ -27,7 +27,7 @@ jobs:
       - name: Tests
         run: bash tests/run-tests.sh
 
-  real-podman:
+  real-podman-rootful:
     runs-on: ubuntu-latest
     container:
       image: quay.io/podman/stable:${{ matrix.podman }}
@@ -43,9 +43,24 @@ jobs:
           persist-credentials: false
       - name: Install tools
         run: dnf install -y --setopt=install_weak_deps=False gawk tar findutils util-linux
-      - name: Rootful
+      - name: Tests
         run: bash tests/real-podman.sh
-      - name: Let the rootless user create cgroups, as systemd would
-        run: chown -R podman /sys/fs/cgroup
+
+  # On the virtual machine itself: rootless containers need systemd for a cgroup.
+  real-podman-rootless:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Podman (5.x) and start a user session
+        run: |
+          sudo apt-get update && sudo apt-get install -y podman
+          sudo loginctl enable-linger "$USER"
+          {
+            echo "XDG_RUNTIME_DIR=/run/user/$UID"
+            echo "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$UID/bus"
+          } >> "$GITHUB_ENV"
       - name: Rootless
-        run: runuser -l podman -c "CGROUP_PARENT=/podman-test bash '$PWD/tests/real-podman.sh'"
+        run: bash tests/real-podman.sh
